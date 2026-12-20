@@ -5,9 +5,13 @@ namespace Innobrain\ComposerFix\Tests;
 use Composer\Advisory\SecurityAdvisory;
 use Composer\Composer;
 use Composer\Config;
+use Composer\DependencyResolver\CooldownPoolFilter;
+use Composer\EventDispatcher\EventDispatcher;
+use Composer\IO\NullIO;
 use Composer\Package\Link;
 use Composer\Package\Locker;
 use Composer\Package\Package;
+use Composer\Package\PackageInterface;
 use Composer\Package\RootPackage;
 use Composer\Repository\ArrayRepository;
 use Composer\Repository\InstalledArrayRepository;
@@ -21,6 +25,7 @@ use Innobrain\ComposerFix\SafeVersionResolver;
 use Innobrain\ComposerFix\ScanResult;
 use Innobrain\ComposerFix\SkippedFix;
 use Innobrain\ComposerFix\Vulnerability;
+use PHPUnit\Framework\Attributes\RequiresMethod;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use RuntimeException;
@@ -144,6 +149,27 @@ final class FixCommandTest extends TestCase
         $this->assertSame(SkippedFix::UNFIXABLE, $skip->reason);
     }
 
+    #[RequiresMethod(CooldownPoolFilter::class, 'filter')]
+    public function test_installable_versions_leave_out_versions_still_in_composers_cooldown(): void
+    {
+        $versions = $this->installableVersions(['policy' => ['cooldown' => ['period' => '7 days']]], [
+            $this->package('vendor/pkg', '1.0.1', released: '-30 days'),
+            $this->package('vendor/pkg', '1.1.0', released: '-1 day'),
+        ]);
+
+        $this->assertSame(['1.0.1'], $versions);
+    }
+
+    public function test_installable_versions_keep_every_version_without_a_cooldown(): void
+    {
+        $versions = $this->installableVersions([], [
+            $this->package('vendor/pkg', '1.0.1', released: '-30 days'),
+            $this->package('vendor/pkg', '1.1.0', released: '-1 day'),
+        ]);
+
+        $this->assertSame(['1.0.1', '1.1.0'], $versions);
+    }
+
     public function test_constraint_for_combines_the_root_constraint_with_dependent_constraints(): void
     {
         $root = new RootPackage('root/root', '1.0.0.0', '1.0.0');
@@ -246,6 +272,23 @@ final class FixCommandTest extends TestCase
         );
     }
 
+    private function installableVersions(array $config, array $published): array
+    {
+        $composer = new Composer();
+        $composer->setConfig(new Config(false));
+        $composer->getConfig()->merge(['config' => $config]);
+        $composer->setPackage(new RootPackage('root/root', '1.0.0.0', '1.0.0'));
+        $composer->setEventDispatcher(new EventDispatcher($composer, new NullIO()));
+
+        $repoSet = new RepositorySet('stable');
+        $repoSet->addRepository(new ArrayRepository($published));
+
+        $method = new ReflectionMethod(FixCommand::class, 'installableVersions');
+        $installable = $method->invoke(new FixCommand(), $repoSet, $composer, ['vendor/pkg']);
+
+        return array_map(fn (PackageInterface $package) => $package->getPrettyVersion(), $installable['vendor/pkg']);
+    }
+
     private function platformOvershoots(Composer $composer, array $installed): array
     {
         $method = new ReflectionMethod(FixCommand::class, 'platformOvershoots');
@@ -314,8 +357,14 @@ final class FixCommandTest extends TestCase
         return $method->invoke(new FixCommand(), $composer, $noDev);
     }
 
-    private function package(string $name, string $version = '1.0.0'): Package
+    private function package(string $name, string $version = '1.0.0', ?string $released = null): Package
     {
-        return new Package($name, (new VersionParser())->normalize($version), $version);
+        $package = new Package($name, (new VersionParser())->normalize($version), $version);
+
+        if ($released !== null) {
+            $package->setReleaseDate(new DateTimeImmutable($released));
+        }
+
+        return $package;
     }
 }
