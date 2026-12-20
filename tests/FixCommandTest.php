@@ -8,11 +8,14 @@ use Composer\Config;
 use Composer\DependencyResolver\CooldownPoolFilter;
 use Composer\EventDispatcher\EventDispatcher;
 use Composer\IO\NullIO;
+use Composer\Package\AliasPackage;
+use Composer\Package\BasePackage;
 use Composer\Package\Link;
 use Composer\Package\Locker;
 use Composer\Package\Package;
 use Composer\Package\PackageInterface;
 use Composer\Package\RootPackage;
+use Composer\Repository\AdvisoryProviderInterface;
 use Composer\Repository\ArrayRepository;
 use Composer\Repository\InstalledArrayRepository;
 use Composer\Repository\LockArrayRepository;
@@ -20,15 +23,18 @@ use Composer\Repository\RepositoryManager;
 use Composer\Repository\RepositorySet;
 use Composer\Semver\VersionParser;
 use DateTimeImmutable;
+use Innobrain\ComposerFix\ConstraintBump;
 use Innobrain\ComposerFix\FixCommand;
-use Innobrain\ComposerFix\SafeVersionResolver;
+use Innobrain\ComposerFix\BumpPlan;
 use Innobrain\ComposerFix\ScanResult;
 use Innobrain\ComposerFix\SkippedFix;
 use Innobrain\ComposerFix\Vulnerability;
 use PHPUnit\Framework\Attributes\RequiresMethod;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
+use ReflectionProperty;
 use RuntimeException;
+use Symfony\Component\Console\Output\BufferedOutput;
 
 final class FixCommandTest extends TestCase
 {
@@ -42,21 +48,10 @@ final class FixCommandTest extends TestCase
 
         $composer = $this->composer(new InstalledArrayRepository([]), $locker);
 
-        $packages = $this->installedPackages($composer, noDev: false);
+        $packages = $this->installedPackages($composer);
 
         $this->assertCount(1, $packages);
         $this->assertSame('vendor/locked', $packages[0]->getName());
-    }
-
-    public function test_lock_file_fallback_excludes_dev_packages_with_no_dev(): void
-    {
-        $locker = $this->createMock(Locker::class);
-        $locker->method('isLocked')->willReturn(true);
-        $locker->expects($this->once())->method('getLockedRepository')->with(false)->willReturn(new LockArrayRepository([]));
-
-        $composer = $this->composer(new InstalledArrayRepository([]), $locker);
-
-        $this->assertSame([], $this->installedPackages($composer, noDev: true));
     }
 
     public function test_fails_when_neither_vendor_nor_lock_file_exists(): void
@@ -70,7 +65,7 @@ final class FixCommandTest extends TestCase
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('nothing to audit');
 
-        $this->installedPackages($composer, noDev: false);
+        $this->installedPackages($composer);
     }
 
     public function test_prefers_installed_packages_when_vendor_exists(): void
@@ -80,19 +75,150 @@ final class FixCommandTest extends TestCase
 
         $composer = $this->composer(new InstalledArrayRepository([$this->package('vendor/installed')]), $locker);
 
-        $packages = $this->installedPackages($composer, noDev: false);
+        $packages = $this->installedPackages($composer);
 
         $this->assertCount(1, $packages);
         $this->assertSame('vendor/installed', $packages[0]->getName());
     }
 
-    public function test_classify_skip_reports_out_of_range_for_root_requirements(): void
+    public function test_no_dev_leaves_dev_packages_out_of_the_audit(): void
     {
+        $composer = new Composer();
+        $composer->setPackage($this->rootRequiring('vendor/prod', '^1.0'));
+
+        $installed = [$this->package('vendor/prod'), $this->package('vendor/devtool')];
+        $method = new ReflectionMethod(FixCommand::class, 'auditedPackages');
+
+        $audited = $method->invoke(new FixCommand(), $composer, $installed, true);
+
+        $this->assertSame(['vendor/prod'], array_map(fn (PackageInterface $package) => $package->getName(), $audited));
+        $this->assertSame($installed, $method->invoke(new FixCommand(), $composer, $installed, false));
+    }
+
+    public function test_scan_holds_the_real_package_when_the_lock_also_holds_its_alias(): void
+    {
+        $real = $this->package('acme/lib', '1.2.3');
+        $alias = new AliasPackage($real, '1.0.0.0', '1.0.0');
+
+        $advisories = new class([]) extends ArrayRepository implements AdvisoryProviderInterface
+        {
+            public function hasSecurityAdvisories(): bool
+            {
+                return true;
+            }
+
+            public function getSecurityAdvisories(array $packageConstraintMap, bool $allowPartialAdvisories = false): array
+            {
+                $affected = (new VersionParser())->parseConstraints('>=1.2.0,<1.2.5');
+                $advisory = new SecurityAdvisory('acme/lib', 'ADVISORY-1', $affected, 'Test advisory', [['name' => 'test', 'remoteId' => '1']], new DateTimeImmutable());
+
+                return ['namesFound' => ['acme/lib'], 'advisories' => ['acme/lib' => [$advisory]]];
+            }
+        };
+
+        $repositoryManager = $this->createMock(RepositoryManager::class);
+        $repositoryManager->method('getRepositories')->willReturn([$advisories]);
+
+        $composer = new Composer();
+        $composer->setPackage(new RootPackage('root/root', '1.0.0.0', '1.0.0'));
+        $composer->setRepositoryManager($repositoryManager);
+
+        $method = new ReflectionMethod(FixCommand::class, 'scan');
+        $scan = $method->invoke(new FixCommand(), $composer, [$real, $alias], false);
+
+        $this->assertCount(1, $scan->vulnerabilities);
+        $this->assertSame('1.2.3', $scan->vulnerabilities[0]->prettyInstalledVersion());
+    }
+
+    public function test_plan_updates_a_package_pinned_with_a_stability_flag(): void
+    {
+        $root = $this->rootRequiring('vendor/flagged', '^2.0@beta');
+        $root->setStabilityFlags(['vendor/flagged' => BasePackage::STABILITY_BETA]);
+
+        $plan = $this->plan(
+            $root,
+            published: [$this->package('vendor/flagged', '2.0.0-beta1'), $this->package('vendor/flagged', '2.0.0-beta3')],
+            installed: [$this->package('vendor/flagged', '2.0.0-beta1')],
+            vulnerabilities: [$this->vulnerability('vendor/flagged', '2.0.0-beta1', '<2.0.0-beta3')],
+        );
+
+        $this->assertSame(['vendor/flagged'], $plan->updatable);
+        $this->assertSame([], $plan->skipped);
+    }
+
+    public function test_plan_skips_a_fix_outside_the_root_constraint_as_out_of_range(): void
+    {
+        $plan = $this->plan(
+            $this->rootRequiring('vendor/pkg', '~7.0.0'),
+            published: [$this->package('vendor/pkg', '7.0.0'), $this->package('vendor/pkg', '7.1.0')],
+            installed: [$this->package('vendor/pkg', '7.0.0')],
+            vulnerabilities: [$this->vulnerability('vendor/pkg', '7.0.0', '<7.1.0')],
+        );
+
+        $this->assertSame(SkippedFix::OUT_OF_RANGE, $plan->skipped[0]->reason);
+        $this->assertSame('7.1.0', $plan->skipped[0]->safeVersion);
+    }
+
+    public function test_plan_skips_a_fix_excluded_by_a_dependent_as_transitive(): void
+    {
+        $dependent = $this->package('dep/dep');
+        $dependent->setRequires(['vendor/pkg' => $this->link('dep/dep', 'vendor/pkg', '~7.0.0')]);
+
+        $plan = $this->plan(
+            $this->rootRequiring('vendor/pkg', '^7.0'),
+            published: [$this->package('vendor/pkg', '7.0.0'), $this->package('vendor/pkg', '7.1.0')],
+            installed: [$this->package('vendor/pkg', '7.0.0'), $dependent],
+            vulnerabilities: [$this->vulnerability('vendor/pkg', '7.0.0', '<7.1.0')],
+        );
+
+        $this->assertSame([], $plan->updatable);
+        $this->assertSame(SkippedFix::TRANSITIVE, $plan->skipped[0]->reason);
+        $this->assertSame('7.1.0', $plan->skipped[0]->safeVersion);
+    }
+
+    public function test_force_bumps_to_a_patch_level_caret_on_the_lowest_safe_version(): void
+    {
+        $plan = $this->plan(
+            $this->rootRequiring('vendor/pkg', '^5.4'),
+            published: [$this->package('vendor/pkg', '5.4.0'), $this->package('vendor/pkg', '5.4.20'), $this->package('vendor/pkg', '5.4.21')],
+            installed: [$this->package('vendor/pkg', '5.4.0')],
+            vulnerabilities: [$this->vulnerability('vendor/pkg', '5.4.0', '<5.4.20')],
+            force: true,
+        );
+
+        $this->assertCount(1, $plan->bumps);
+        $this->assertSame('require', $plan->bumps[0]->requireKey);
+        $this->assertSame('^5.4', $plan->bumps[0]->from);
+        $this->assertSame('^5.4.20', $plan->bumps[0]->to);
+        $this->assertSame('5.4.20', $plan->bumps[0]->safeVersion);
+    }
+
+    public function test_force_never_bumps_past_a_dependents_constraint(): void
+    {
+        $dependent = $this->package('dep/dep');
+        $dependent->setRequires(['vendor/pkg' => $this->link('dep/dep', 'vendor/pkg', '~7.0.0')]);
+
+        $plan = $this->plan(
+            $this->rootRequiring('vendor/pkg', '^7.0'),
+            published: [$this->package('vendor/pkg', '7.0.0'), $this->package('vendor/pkg', '7.1.0')],
+            installed: [$this->package('vendor/pkg', '7.0.0'), $dependent],
+            vulnerabilities: [$this->vulnerability('vendor/pkg', '7.0.0', '<7.1.0')],
+            force: true,
+        );
+
+        $this->assertSame([], $plan->bumps);
+        $this->assertSame(SkippedFix::TRANSITIVE, $plan->skipped[0]->reason);
+    }
+
+    public function test_classify_skip_reports_out_of_range_when_only_the_root_constraint_blocks_the_fix(): void
+    {
+        $fix = $this->package('vendor/pkg', '8.0.0');
+
         $skip = $this->classifySkip(
             $this->vulnerability('vendor/pkg', '7.0.0', '<8.0.0'),
-            installable: [$this->package('vendor/pkg', '8.0.0')],
+            candidates: [$fix],
+            allowedByDependents: [$fix],
             published: [$this->package('vendor/pkg', '8.0.0')],
-            transitive: false,
         );
 
         $this->assertSame(SkippedFix::OUT_OF_RANGE, $skip->reason);
@@ -103,21 +229,24 @@ final class FixCommandTest extends TestCase
     {
         $skip = $this->classifySkip(
             $this->vulnerability('vendor/pkg', '7.0.0', '<8.0.0'),
-            installable: [$this->package('vendor/pkg', '8.0.0')],
+            candidates: [$this->package('vendor/pkg', '8.0.0')],
+            allowedByDependents: [],
             published: [$this->package('vendor/pkg', '8.0.0')],
-            transitive: true,
         );
 
         $this->assertSame(SkippedFix::TRANSITIVE, $skip->reason);
+        $this->assertSame('8.0.0', $skip->safeVersion);
     }
 
     public function test_classify_skip_reports_held_back_when_only_the_pool_lacks_the_fix(): void
     {
+        $installable = $this->package('vendor/pkg', '7.1.0');
+
         $skip = $this->classifySkip(
             $this->vulnerability('vendor/pkg', '7.0.0', '<7.2.0'),
-            installable: [$this->package('vendor/pkg', '7.1.0')],
+            candidates: [$installable],
+            allowedByDependents: [$installable],
             published: [$this->package('vendor/pkg', '7.1.0'), $this->package('vendor/pkg', '7.2.0')],
-            transitive: false,
         );
 
         $this->assertSame(SkippedFix::HELD_BACK, $skip->reason);
@@ -128,9 +257,9 @@ final class FixCommandTest extends TestCase
     {
         $skip = $this->classifySkip(
             $this->vulnerability('laravel/framework', '10.10.0', '<10.48.29'),
-            installable: [],
+            candidates: [],
+            allowedByDependents: [],
             published: [$this->package('laravel/framework', '10.x-dev')],
-            transitive: false,
             minimumStability: 'dev',
         );
 
@@ -139,11 +268,13 @@ final class FixCommandTest extends TestCase
 
     public function test_classify_skip_reports_unfixable_when_nothing_escapes(): void
     {
+        $installable = $this->package('vendor/pkg', '1.5.0');
+
         $skip = $this->classifySkip(
             $this->vulnerability('vendor/pkg', '1.0.0', '>=1.0.0'),
-            installable: [$this->package('vendor/pkg', '1.5.0')],
+            candidates: [$installable],
+            allowedByDependents: [$installable],
             published: [$this->package('vendor/pkg', '1.5.0')],
-            transitive: false,
         );
 
         $this->assertSame(SkippedFix::UNFIXABLE, $skip->reason);
@@ -170,22 +301,64 @@ final class FixCommandTest extends TestCase
         $this->assertSame(['1.0.1', '1.1.0'], $versions);
     }
 
-    public function test_constraint_for_combines_the_root_constraint_with_dependent_constraints(): void
+    public function test_dependents_constraint_combines_the_constraints_of_installed_dependents(): void
     {
-        $root = new RootPackage('root/root', '1.0.0.0', '1.0.0');
-        $root->setRequires(['vendor/pkg' => $this->link('root/root', 'vendor/pkg', '^7.0')]);
+        $first = $this->package('dep/first');
+        $first->setRequires(['vendor/pkg' => $this->link('dep/first', 'vendor/pkg', '^7.0')]);
 
-        $dependent = $this->package('dep/dep', '1.0.0');
-        $dependent->setRequires(['vendor/pkg' => $this->link('dep/dep', 'vendor/pkg', '~7.2.0')]);
+        $second = $this->package('dep/second');
+        $second->setRequires(['vendor/pkg' => $this->link('dep/second', 'vendor/pkg', '~7.2.0')]);
 
-        $method = new ReflectionMethod(FixCommand::class, 'constraintFor');
-        $constraint = $method->invoke(new FixCommand(), $root, [$dependent], 'vendor/pkg');
+        $method = new ReflectionMethod(FixCommand::class, 'dependentsConstraint');
+        $constraint = $method->invoke(new FixCommand(), [$first, $second, $this->package('vendor/unrelated')], 'vendor/pkg');
 
         $parser = new VersionParser();
 
         $this->assertTrue($constraint->matches($parser->parseConstraints('7.2.5')));
         $this->assertFalse($constraint->matches($parser->parseConstraints('7.9.0')));
         $this->assertFalse($constraint->matches($parser->parseConstraints('8.0.0')));
+    }
+
+    public function test_apply_bumps_keeps_the_order_of_the_require_block(): void
+    {
+        $composerFile = (string) tempnam(sys_get_temp_dir(), 'composer-fix');
+        file_put_contents($composerFile, json_encode(['require' => ['laravel/framework' => '^11.0', 'guzzlehttp/guzzle' => '^7.0']], JSON_PRETTY_PRINT));
+
+        $plan = new BumpPlan([new ConstraintBump('guzzlehttp/guzzle', 'require', '^7.0', '^7.9.2', '7.9.2')]);
+
+        (new ReflectionMethod(FixCommand::class, 'applyBumps'))->invoke(new FixCommand(), $composerFile, $plan);
+
+        $require = json_decode((string) file_get_contents($composerFile), true)['require'];
+        unlink($composerFile);
+
+        $this->assertSame(['laravel/framework' => '^11.0', 'guzzlehttp/guzzle' => '^7.9.2'], $require);
+    }
+
+    public function test_json_output_prints_advisory_text_verbatim(): void
+    {
+        $advisory = new SecurityAdvisory(
+            'vendor/pkg',
+            'ADVISORY-1',
+            (new VersionParser())->parseConstraints('<1.1.0'),
+            'Stored XSS via <info> in widget',
+            [['name' => 'test', 'remoteId' => '1']],
+            new DateTimeImmutable(),
+            null,
+            'https://example.test/a\<b',
+        );
+
+        $scan = new ScanResult([new Vulnerability($this->package('vendor/pkg'), [$advisory])], []);
+
+        $command = new FixCommand();
+        (new ReflectionProperty(FixCommand::class, 'json'))->setValue($command, true);
+
+        $output = new BufferedOutput();
+        (new ReflectionMethod(FixCommand::class, 'finish'))->invoke($command, $output, $scan, new BumpPlan(), 0);
+
+        $result = json_decode($output->fetch(), true, flags: JSON_THROW_ON_ERROR);
+
+        $this->assertSame('Stored XSS via <info> in widget', $result['advisories'][0]['advisories'][0]['title']);
+        $this->assertSame('https://example.test/a\<b', $result['advisories'][0]['advisories'][0]['link']);
     }
 
     public function test_platform_overshoots_flags_packages_above_the_configured_platform_php(): void
@@ -231,6 +404,18 @@ final class FixCommandTest extends TestCase
         $this->assertSame([], $this->platformOvershoots($composer, [$package]));
     }
 
+    public function test_platform_overshoots_report_an_aliased_package_once(): void
+    {
+        $composer = $this->composerWithPlatform(platformPhp: '8.1.0');
+
+        $package = $this->package('acme/lib', 'dev-main');
+        $package->setRequires(['php' => $this->link('acme/lib', 'php', '>=8.2')]);
+
+        $overshoots = $this->platformOvershoots($composer, [new AliasPackage($package, '2.9999999.9999999.9999999-dev', '2.x-dev'), $package]);
+
+        $this->assertCount(1, $overshoots);
+    }
+
     public function test_updated_versions_diffs_the_scanned_packages_against_the_fresh_install(): void
     {
         $scan = new ScanResult([
@@ -249,11 +434,27 @@ final class FixCommandTest extends TestCase
         ], $updated);
     }
 
+    private function plan(RootPackage $root, array $published, array $installed, array $vulnerabilities, bool $force = false): BumpPlan
+    {
+        $repositoryManager = $this->createMock(RepositoryManager::class);
+        $repositoryManager->method('getRepositories')->willReturn([new ArrayRepository($published)]);
+
+        $composer = new Composer();
+        $composer->setConfig(new Config(false));
+        $composer->setPackage($root);
+        $composer->setRepositoryManager($repositoryManager);
+        $composer->setEventDispatcher(new EventDispatcher($composer, new NullIO()));
+
+        $method = new ReflectionMethod(FixCommand::class, 'plan');
+
+        return $method->invoke(new FixCommand(), $composer, new ScanResult($vulnerabilities, []), $installed, $force);
+    }
+
     private function classifySkip(
         Vulnerability $vulnerability,
-        array $installable,
+        array $candidates,
+        array $allowedByDependents,
         array $published,
-        bool $transitive,
         string $minimumStability = 'stable',
     ): SkippedFix {
         $repoSet = new RepositorySet($minimumStability);
@@ -261,15 +462,7 @@ final class FixCommandTest extends TestCase
 
         $method = new ReflectionMethod(FixCommand::class, 'classifySkip');
 
-        return $method->invoke(
-            new FixCommand(),
-            new SafeVersionResolver(),
-            $repoSet,
-            $vulnerability,
-            $installable,
-            $transitive,
-            $minimumStability,
-        );
+        return $method->invoke(new FixCommand(), $repoSet, $vulnerability, $candidates, $allowedByDependents);
     }
 
     private function installableVersions(array $config, array $published): array
@@ -317,6 +510,14 @@ final class FixCommandTest extends TestCase
         return $composer;
     }
 
+    private function rootRequiring(string $name, string $constraint): RootPackage
+    {
+        $root = new RootPackage('root/root', '1.0.0.0', '1.0.0');
+        $root->setRequires([$name => $this->link('root/root', $name, $constraint)]);
+
+        return $root;
+    }
+
     private function vulnerability(string $name, string $installed, string $affected): Vulnerability
     {
         $parser = new VersionParser();
@@ -350,11 +551,11 @@ final class FixCommandTest extends TestCase
         return $composer;
     }
 
-    private function installedPackages(Composer $composer, bool $noDev): array
+    private function installedPackages(Composer $composer): array
     {
         $method = new ReflectionMethod(FixCommand::class, 'installedPackages');
 
-        return $method->invoke(new FixCommand(), $composer, $noDev);
+        return $method->invoke(new FixCommand(), $composer);
     }
 
     private function package(string $name, string $version = '1.0.0', ?string $released = null): Package

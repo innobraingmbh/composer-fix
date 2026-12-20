@@ -10,9 +10,8 @@ use Composer\Factory;
 use Composer\Installer;
 use Composer\IO\IOInterface;
 use Composer\Json\JsonManipulator;
+use Composer\Package\AliasPackage;
 use Composer\Package\PackageInterface;
-use Composer\Package\RootPackageInterface;
-use Composer\Package\Version\VersionSelector;
 use Composer\Plugin\CommandEvent;
 use Composer\Plugin\PluginEvents;
 use Composer\Policy\ListPolicyConfig;
@@ -29,6 +28,7 @@ use RuntimeException;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
+use Throwable;
 
 class FixCommand extends BaseCommand
 {
@@ -40,7 +40,7 @@ class FixCommand extends BaseCommand
             ->setName('fix')
             ->setDescription('Updates packages flagged by composer audit to non-vulnerable versions')
             ->setDefinition([
-                new InputOption('no-dev', null, InputOption::VALUE_NONE, 'Ignore require-dev packages.'),
+                new InputOption('no-dev', null, InputOption::VALUE_NONE, 'Ignore require-dev packages in the audit.'),
                 new InputOption('force', null, InputOption::VALUE_NONE, 'Bump composer.json constraints when the safe version is out of range (may include breaking changes).'),
                 new InputOption('dry-run', null, InputOption::VALUE_NONE, 'Show what would change without touching composer.json, the lock file, or vendor.'),
                 new InputOption('with-dependencies', 'w', InputOption::VALUE_NONE, 'Also update the dependencies of the affected packages, except root requirements.'),
@@ -56,7 +56,7 @@ that is no longer affected.
 
 By default it updates only within your existing composer.json constraints, like a
 normal <info>composer update</info>. Packages whose safe version is not reachable —
-out of range, blocked by dependents, held back by a pool filter, or unfixable —
+out of range, blocked by dependents, held back by a cooldown, or unfixable —
 are skipped and reported, so the reachable fixes still land.
 
 A branch head (dev version) is never treated as a fix: when only e.g. 10.x-dev
@@ -97,8 +97,8 @@ EOT
         $noFail = (bool) $input->getOption('no-fail');
         $this->json = (bool) $input->getOption('json');
 
-        $installed = $this->installedPackages($composer, $noDev);
-        $scan = $this->scan($composer, $installed, $ignoreUnreachable);
+        $installed = $this->installedPackages($composer);
+        $scan = $this->scan($composer, $this->auditedPackages($composer, $installed, $noDev), $ignoreUnreachable);
 
         foreach ($scan->unreachableRepos as $message) {
             $io->writeError('<warning>[composer-fix] '.$message.'</warning>');
@@ -107,7 +107,7 @@ EOT
         if ($scan->isClean()) {
             $this->status($io, '<info>[composer-fix] No security vulnerability advisories found for installed packages.</info>');
 
-            return $this->finish($output, $scan, new BumpPlan([], [], []), [], $scan, [], 0);
+            return $this->finish($output, $scan, new BumpPlan(), residual: $scan, exitCode: 0);
         }
 
         $this->reportVulnerabilities($io, $scan);
@@ -137,49 +137,54 @@ EOT
             $this->status($io, '<warning>[composer-fix] No affected package has a reachable safe version — nothing to update.</warning>');
 
             if ($dryRun) {
-                return $this->finish($output, $scan, $plan, [], null, [], 0);
+                return $this->finish($output, $scan, $plan, exitCode: 0);
             }
 
-            return $this->finish($output, $scan, $plan, [], $scan, [], $this->reportResidual($io, $scan, $force, $noFail));
+            return $this->finish($output, $scan, $plan, residual: $scan, exitCode: $this->reportResidual($io, $scan, $force, $noFail));
         }
 
         $this->status($io, $dryRun
             ? '<info>[composer-fix] Dry run — simulating an in-range update of the affected packages.</info>'
             : '<info>[composer-fix] Updating affected packages...</info>');
 
-        $status = $this->runUpdate($input, $io, $composer, $allowList, $dryRun);
+        try {
+            $status = $this->runUpdate($input, $io, $composer, $allowList, $dryRun);
+        } catch (Throwable $e) {
+            $this->restore($io, $composerFile, $jsonBackup, $lockFile, $lockBackup);
+
+            throw $e;
+        }
 
         if ($status !== 0) {
-            if ($jsonBackup !== null) {
-                file_put_contents($composerFile, $jsonBackup);
+            $this->restore($io, $composerFile, $jsonBackup, $lockFile, $lockBackup);
 
-                if ($lockBackup !== null) {
-                    file_put_contents($lockFile, $lockBackup);
-                } elseif (file_exists($lockFile)) {
-                    unlink($lockFile);
-                }
-
-                $io->writeError('<error>[composer-fix] Update failed — restored composer.json'.($lockBackup !== null ? ' and composer.lock' : '').'.</error>');
-            }
-
-            return $this->finish($output, $scan, $plan, [], null, [], $status);
+            return $this->finish($output, $scan, $plan, exitCode: $status);
         }
 
         if ($dryRun) {
-            return $this->finish($output, $scan, $plan, [], null, [], 0);
+            return $this->finish($output, $scan, $plan, exitCode: 0);
         }
 
         $this->resetComposer();
         $composer = $this->requireComposer();
-        $freshInstalled = $this->installedPackages($composer, $noDev);
+        $freshInstalled = $this->installedPackages($composer);
+        $freshAudited = $this->auditedPackages($composer, $freshInstalled, $noDev);
 
         $updated = $this->updatedVersions($scan, $freshInstalled);
-        $overshoots = $this->platformOvershoots($composer, $freshInstalled);
+        $overshoots = $this->platformOvershoots($composer, $freshAudited);
         $this->reportOvershoots($io, $overshoots);
 
-        $residual = $this->scan($composer, $freshInstalled, $ignoreUnreachable);
+        $residual = $this->scan($composer, $freshAudited, $ignoreUnreachable);
 
-        return $this->finish($output, $scan, $plan, $updated, $residual, $overshoots, $this->reportResidual($io, $residual, $force, $noFail));
+        return $this->finish(
+            $output,
+            $scan,
+            $plan,
+            updated: $updated,
+            residual: $residual,
+            overshoots: $overshoots,
+            exitCode: $this->reportResidual($io, $residual, $force, $noFail),
+        );
     }
 
     /**
@@ -192,29 +197,40 @@ EOT
         $composer->getEventDispatcher()->dispatch($event->getName(), $event);
     }
 
-    private function scan(Composer $composer, array $installed, bool $ignoreUnreachable): ScanResult
+    /**
+     * @param  list<PackageInterface>  $packages
+     */
+    private function scan(Composer $composer, array $packages, bool $ignoreUnreachable): ScanResult
     {
-        if ($installed === []) {
+        if ($packages === []) {
             return new ScanResult([], []);
         }
 
-        return (new AdvisoryScanner())->scan($this->createRepositorySet($composer), $installed, $ignoreUnreachable);
+        $result = $this->createRepositorySet($composer)->getMatchingSecurityAdvisories($packages, false, $ignoreUnreachable);
+        $packagesByName = $this->packagesByName($packages);
+        $vulnerabilities = [];
+
+        foreach ($result['advisories'] as $name => $advisories) {
+            if ($advisories === [] || ! isset($packagesByName[$name])) {
+                continue;
+            }
+
+            $vulnerabilities[] = new Vulnerability($packagesByName[$name], array_values($advisories));
+        }
+
+        return new ScanResult($vulnerabilities, $result['unreachableRepos']);
     }
 
     /**
      * @return list<PackageInterface>
      */
-    private function installedPackages(Composer $composer, bool $noDev): array
+    private function installedPackages(Composer $composer): array
     {
         $installedRepo = new InstalledRepository([$composer->getRepositoryManager()->getLocalRepository()]);
         $packages = $installedRepo->getPackages();
 
         if ($packages === []) {
-            return $this->lockedPackages($composer, $noDev);
-        }
-
-        if ($noDev) {
-            return array_values(RepositoryUtils::filterRequiredPackages($packages, $composer->getPackage()));
+            return $this->lockedPackages($composer);
         }
 
         return array_values($packages);
@@ -223,7 +239,7 @@ EOT
     /**
      * @return list<PackageInterface>
      */
-    private function lockedPackages(Composer $composer, bool $noDev): array
+    private function lockedPackages(Composer $composer): array
     {
         $locker = $composer->getLocker();
 
@@ -233,7 +249,37 @@ EOT
 
         $this->getIO()->writeError('<info>[composer-fix] vendor/ is not installed — auditing the lock file instead.</info>');
 
-        return array_values($locker->getLockedRepository(! $noDev)->getPackages());
+        return array_values($locker->getLockedRepository(true)->getPackages());
+    }
+
+    /**
+     * @param  list<PackageInterface>  $installed
+     * @return list<PackageInterface>
+     */
+    private function auditedPackages(Composer $composer, array $installed, bool $noDev): array
+    {
+        if (! $noDev) {
+            return $installed;
+        }
+
+        return array_values(RepositoryUtils::filterRequiredPackages($installed, $composer->getPackage()));
+    }
+
+    /**
+     * @param  list<PackageInterface>  $packages
+     * @return array<string, PackageInterface>
+     */
+    private function packagesByName(array $packages): array
+    {
+        $packagesByName = [];
+
+        foreach ($packages as $package) {
+            if (! $package instanceof AliasPackage) {
+                $packagesByName[$package->getName()] = $package;
+            }
+        }
+
+        return $packagesByName;
     }
 
     private function createRepositorySet(Composer $composer): RepositorySet
@@ -260,12 +306,8 @@ EOT
         $rootPackage = $composer->getPackage();
         $requires = $rootPackage->getRequires();
         $devRequires = $rootPackage->getDevRequires();
-        $minimumStability = $rootPackage->getMinimumStability();
 
         $repoSet = $this->createRepositorySet($composer);
-        $resolver = new SafeVersionResolver();
-        $versionSelector = new VersionSelector($repoSet);
-
         $installable = $this->installableVersions($repoSet, $composer, $scan->names());
 
         $bumps = [];
@@ -274,43 +316,32 @@ EOT
 
         foreach ($scan->vulnerabilities as $vulnerability) {
             $name = $vulnerability->name();
-            $affected = $vulnerability->affectedConstraint();
-            $installedVersion = $vulnerability->installedVersion();
+            $rootLink = $requires[$name] ?? $devRequires[$name] ?? null;
             $candidates = $installable[$name] ?? [];
+            $allowedByDependents = $this->matching($candidates, $this->dependentsConstraint($installed, $name));
 
-            $requireKey = isset($requires[$name]) ? 'require' : (isset($devRequires[$name]) ? 'require-dev' : null);
-
-            if ($force && $requireKey !== null) {
-                $safe = $resolver->lowestSafeVersion($candidates, $affected, $installedVersion, $minimumStability);
+            if ($force && $rootLink !== null) {
+                $safe = $vulnerability->lowestSafeVersion($allowedByDependents);
 
                 if ($safe !== null) {
-                    $current = ($requireKey === 'require' ? $requires : $devRequires)[$name];
-
                     $bumps[] = new ConstraintBump(
                         $name,
-                        $requireKey,
-                        $current->getPrettyConstraint(),
-                        $this->recommendedConstraint($safe, $versionSelector),
+                        isset($requires[$name]) ? 'require' : 'require-dev',
+                        $rootLink->getPrettyConstraint(),
+                        '^'.ltrim($safe->getPrettyVersion(), 'vV'),
                         $safe->getPrettyVersion(),
                     );
-                } else {
-                    $skipped[] = $this->classifySkip($resolver, $repoSet, $vulnerability, $candidates, false, $minimumStability);
-                }
 
-                continue;
+                    continue;
+                }
             }
 
-            $reachable = $this->constraintFor($rootPackage, $installed, $name);
+            $inRange = $this->matching($allowedByDependents, $rootLink?->getConstraint() ?? new MatchAllConstraint());
 
-            $inRange = array_values(array_filter(
-                $candidates,
-                static fn (PackageInterface $candidate): bool => $reachable->matches(new Constraint('==', $candidate->getVersion())),
-            ));
-
-            if ($resolver->lowestSafeVersion($inRange, $affected, $installedVersion, $minimumStability) !== null) {
+            if ($vulnerability->lowestSafeVersion($inRange) !== null) {
                 $updatable[] = $name;
             } else {
-                $skipped[] = $this->classifySkip($resolver, $repoSet, $vulnerability, $candidates, $requireKey === null, $minimumStability);
+                $skipped[] = $this->classifySkip($repoSet, $vulnerability, $candidates, $allowedByDependents);
             }
         }
 
@@ -320,15 +351,9 @@ EOT
     /**
      * @param  list<PackageInterface>  $installed
      */
-    private function constraintFor(RootPackageInterface $rootPackage, array $installed, string $name): ConstraintInterface
+    private function dependentsConstraint(array $installed, string $name): ConstraintInterface
     {
         $constraints = [];
-
-        foreach ([$rootPackage->getRequires(), $rootPackage->getDevRequires()] as $links) {
-            if (isset($links[$name])) {
-                $constraints[] = $links[$name]->getConstraint();
-            }
-        }
 
         foreach ($installed as $package) {
             $link = $package->getRequires()[$name] ?? null;
@@ -338,43 +363,49 @@ EOT
             }
         }
 
-        if ($constraints === []) {
-            return new MatchAllConstraint();
-        }
-
         return MultiConstraint::create($constraints, true);
     }
 
-    private function classifySkip(
-        SafeVersionResolver $resolver,
-        RepositorySet $repoSet,
-        Vulnerability $vulnerability,
-        array $installableCandidates,
-        bool $transitive,
-        string $minimumStability,
-    ): SkippedFix {
+    /**
+     * @param  list<PackageInterface>  $candidates
+     * @return list<PackageInterface>
+     */
+    private function matching(array $candidates, ConstraintInterface $constraint): array
+    {
+        return array_values(array_filter(
+            $candidates,
+            static fn (PackageInterface $candidate): bool => $constraint->matches(new Constraint('==', $candidate->getVersion())),
+        ));
+    }
+
+    /**
+     * @param  list<PackageInterface>  $candidates
+     * @param  list<PackageInterface>  $allowedByDependents
+     */
+    private function classifySkip(RepositorySet $repoSet, Vulnerability $vulnerability, array $candidates, array $allowedByDependents): SkippedFix
+    {
         $name = $vulnerability->name();
-        $affected = $vulnerability->affectedConstraint();
-        $installedVersion = $vulnerability->installedVersion();
 
-        $installableSafe = $resolver->lowestSafeVersion($installableCandidates, $affected, $installedVersion, $minimumStability);
+        $safe = $vulnerability->lowestSafeVersion($allowedByDependents);
 
-        if ($installableSafe !== null) {
-            return new SkippedFix(
-                $name,
-                $transitive ? SkippedFix::TRANSITIVE : SkippedFix::OUT_OF_RANGE,
-                $installableSafe->getPrettyVersion(),
-            );
+        if ($safe !== null) {
+            return new SkippedFix($name, SkippedFix::OUT_OF_RANGE, $safe->getPrettyVersion());
+        }
+
+        $safe = $vulnerability->lowestSafeVersion($candidates);
+
+        if ($safe !== null) {
+            return new SkippedFix($name, SkippedFix::TRANSITIVE, $safe->getPrettyVersion());
         }
 
         $published = $repoSet->findPackages($name);
-        $publishedSafe = $resolver->lowestSafeVersion($published, $affected, $installedVersion, $minimumStability);
+        $safe = $vulnerability->lowestSafeVersion($published);
 
-        if ($publishedSafe !== null) {
-            return new SkippedFix($name, SkippedFix::HELD_BACK, $publishedSafe->getPrettyVersion());
+        if ($safe !== null) {
+            return new SkippedFix($name, SkippedFix::HELD_BACK, $safe->getPrettyVersion());
         }
 
-        if ($resolver->lowestSafeVersion($published, $affected, $installedVersion, $minimumStability, allowDev: true) !== null) {
+        if ($vulnerability->lowestSafeVersion($published, allowDev: true) !== null) {
             return new SkippedFix($name, SkippedFix::DEV_ONLY);
         }
 
@@ -391,17 +422,13 @@ EOT
      */
     private function installableVersions(RepositorySet $repoSet, Composer $composer, array $names): array
     {
-        if ($names === []) {
-            return [];
-        }
-
         $request = new Request();
 
         foreach ($names as $name) {
             $request->requireName($name);
         }
 
-        $request->restrictPackages(array_map('strtolower', $names));
+        $request->restrictPackages($names);
 
         $cooldown = $this->cooldownFilter($composer);
 
@@ -436,23 +463,12 @@ EOT
         return new CooldownPoolFilter($policy->cooldown);
     }
 
-    private function recommendedConstraint(PackageInterface $safe, VersionSelector $versionSelector): string
-    {
-        $pretty = ltrim($safe->getPrettyVersion(), 'vV');
-
-        if (preg_match('/^\d+\.\d+/', $pretty) === 1) {
-            return '^'.$pretty;
-        }
-
-        return $versionSelector->findRecommendedRequireVersion($safe);
-    }
-
     private function applyBumps(string $composerFile, BumpPlan $plan): void
     {
         $manipulator = new JsonManipulator((string) file_get_contents($composerFile));
 
         foreach ($plan->bumps as $bump) {
-            if (! $manipulator->addLink($bump->requireKey, $bump->name, $bump->to, true)) {
+            if (! $manipulator->addLink($bump->requireKey, $bump->name, $bump->to)) {
                 throw new RuntimeException(sprintf(
                     '[composer-fix] Unable to rewrite the "%s" constraint for %s in %s — bump it manually.',
                     $bump->requireKey,
@@ -463,6 +479,23 @@ EOT
         }
 
         file_put_contents($composerFile, $manipulator->getContents());
+    }
+
+    private function restore(IOInterface $io, string $composerFile, ?string $jsonBackup, string $lockFile, ?string $lockBackup): void
+    {
+        if ($jsonBackup === null) {
+            return;
+        }
+
+        file_put_contents($composerFile, $jsonBackup);
+
+        if ($lockBackup !== null) {
+            file_put_contents($lockFile, $lockBackup);
+        } elseif (file_exists($lockFile)) {
+            unlink($lockFile);
+        }
+
+        $io->writeError('<error>[composer-fix] Update failed — restored composer.json'.($lockBackup !== null ? ' and composer.lock' : '').'.</error>');
     }
 
     private function runUpdate(InputInterface $input, IOInterface $io, Composer $composer, array $allowList, bool $dryRun): int
@@ -583,16 +616,11 @@ EOT
      */
     private function updatedVersions(ScanResult $scan, array $freshInstalled): array
     {
-        $byName = [];
-
-        foreach ($freshInstalled as $package) {
-            $byName[$package->getName()] = $package->getPrettyVersion();
-        }
-
+        $installedByName = $this->packagesByName($freshInstalled);
         $updated = [];
 
         foreach ($scan->vulnerabilities as $vulnerability) {
-            $now = $byName[$vulnerability->name()] ?? null;
+            $now = ($installedByName[$vulnerability->name()] ?? null)?->getPrettyVersion();
 
             if ($now !== null && $now !== $vulnerability->prettyInstalledVersion()) {
                 $updated[] = [
@@ -632,7 +660,7 @@ EOT
         $floorVersion = new Constraint('==', $floor);
         $overshoots = [];
 
-        foreach ($installed as $package) {
+        foreach ($this->packagesByName($installed) as $package) {
             $link = $package->getRequires()['php'] ?? null;
 
             if ($link !== null && ! $link->getConstraint()->matches($floorVersion)) {
@@ -680,7 +708,7 @@ EOT
         }
 
         $io->writeError($force
-            ? '<warning>[composer-fix] Some safe versions are held back by a pool filter or need manual changes — see above.</warning>'
+            ? '<warning>[composer-fix] Some safe versions are held back by a cooldown or need manual changes — see above.</warning>'
             : '<warning>[composer-fix] Safe versions are out of range or held back. '
                 .'Try `composer fix --force` (bump constraints) or `composer fix -W` (also update dependencies).</warning>');
 
@@ -695,10 +723,10 @@ EOT
         OutputInterface $output,
         ScanResult $scan,
         BumpPlan $plan,
-        array $updated,
-        ?ScanResult $residual,
-        array $overshoots,
         int $exitCode,
+        array $updated = [],
+        ?ScanResult $residual = null,
+        array $overshoots = [],
     ): int {
         if (! $this->json) {
             return $exitCode;
@@ -736,7 +764,7 @@ EOT
             'platformWarnings' => $overshoots,
         ];
 
-        $output->writeln((string) json_encode($result, JSON_UNESCAPED_SLASHES));
+        $output->writeln(json_encode($result, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW);
 
         return $exitCode;
     }
