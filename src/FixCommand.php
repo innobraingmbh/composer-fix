@@ -105,9 +105,9 @@ EOT
         }
 
         if ($scan->isClean()) {
-            $this->status($io, '<info>[composer-fix] No security vulnerability advisories found for installed packages.</info>');
+            $this->write($io, '<info>[composer-fix] No security vulnerability advisories found for installed packages.</info>');
 
-            return $this->finish($output, $scan, new BumpPlan(), residual: $scan, exitCode: 0);
+            return $this->finish($output, $scan, new FixPlan(), residual: $scan, exitCode: 0);
         }
 
         $this->reportVulnerabilities($io, $scan);
@@ -117,11 +117,11 @@ EOT
 
         $composerFile = Factory::getComposerFile();
         $lockFile = Factory::getLockFile($composerFile);
-        $jsonBackup = null;
+        $composerBackup = null;
         $lockBackup = null;
 
         if (! $dryRun && $plan->hasBumps()) {
-            $jsonBackup = file_get_contents($composerFile);
+            $composerBackup = file_get_contents($composerFile);
             $lockBackup = file_exists($lockFile) ? file_get_contents($lockFile) : null;
 
             $this->applyBumps($composerFile, $plan);
@@ -134,7 +134,7 @@ EOT
         $allowList = $plan->allowList();
 
         if ($allowList === []) {
-            $this->status($io, '<warning>[composer-fix] No affected package has a reachable safe version — nothing to update.</warning>');
+            $this->write($io, '<warning>[composer-fix] No affected package has a reachable safe version — nothing to update.</warning>');
 
             if ($dryRun) {
                 return $this->finish($output, $scan, $plan, exitCode: 0);
@@ -143,22 +143,22 @@ EOT
             return $this->finish($output, $scan, $plan, residual: $scan, exitCode: $this->reportResidual($io, $scan, $force, $noFail));
         }
 
-        $this->status($io, $dryRun
+        $this->write($io, $dryRun
             ? '<info>[composer-fix] Dry run — simulating an in-range update of the affected packages.</info>'
             : '<info>[composer-fix] Updating affected packages...</info>');
 
         try {
-            $status = $this->runUpdate($input, $io, $composer, $allowList, $dryRun);
+            $exitCode = $this->runUpdate($input, $io, $composer, $allowList, $dryRun);
         } catch (Throwable $e) {
-            $this->restore($io, $composerFile, $jsonBackup, $lockFile, $lockBackup);
+            $this->restore($io, $composerFile, $composerBackup, $lockFile, $lockBackup);
 
             throw $e;
         }
 
-        if ($status !== 0) {
-            $this->restore($io, $composerFile, $jsonBackup, $lockFile, $lockBackup);
+        if ($exitCode !== 0) {
+            $this->restore($io, $composerFile, $composerBackup, $lockFile, $lockBackup);
 
-            return $this->finish($output, $scan, $plan, exitCode: $status);
+            return $this->finish($output, $scan, $plan, exitCode: $exitCode);
         }
 
         if ($dryRun) {
@@ -171,8 +171,8 @@ EOT
         $freshAudited = $this->auditedPackages($composer, $freshInstalled, $noDev);
 
         $updated = $this->updatedVersions($scan, $freshInstalled);
-        $overshoots = $this->platformOvershoots($composer, $freshAudited);
-        $this->reportOvershoots($io, $overshoots);
+        $platformWarnings = $this->platformWarnings($composer, $freshAudited);
+        $this->reportPlatformWarnings($io, $platformWarnings);
 
         $residual = $this->scan($composer, $freshAudited, $ignoreUnreachable);
 
@@ -182,7 +182,7 @@ EOT
             $plan,
             updated: $updated,
             residual: $residual,
-            overshoots: $overshoots,
+            platformWarnings: $platformWarnings,
             exitCode: $this->reportResidual($io, $residual, $force, $noFail),
         );
     }
@@ -301,7 +301,7 @@ EOT
      *
      * @param  list<PackageInterface>  $installed
      */
-    private function plan(Composer $composer, ScanResult $scan, array $installed, bool $force): BumpPlan
+    private function plan(Composer $composer, ScanResult $scan, array $installed, bool $force): FixPlan
     {
         $rootPackage = $composer->getPackage();
         $requires = $rootPackage->getRequires();
@@ -345,7 +345,7 @@ EOT
             }
         }
 
-        return new BumpPlan($bumps, $updatable, $skipped);
+        return new FixPlan($bumps, $updatable, $skipped);
     }
 
     /**
@@ -430,11 +430,11 @@ EOT
 
         $request->restrictPackages($names);
 
-        $cooldown = $this->cooldownFilter($composer);
+        $cooldownFilter = $this->cooldownFilter($composer);
 
-        $pool = $cooldown === null
+        $pool = $cooldownFilter === null
             ? $repoSet->createPool($request, $this->getIO(), $composer->getEventDispatcher())
-            : $repoSet->createPool($request, $this->getIO(), $composer->getEventDispatcher(), cooldownPoolFilter: $cooldown);
+            : $repoSet->createPool($request, $this->getIO(), $composer->getEventDispatcher(), cooldownPoolFilter: $cooldownFilter);
 
         $byName = [];
 
@@ -463,7 +463,7 @@ EOT
         return new CooldownPoolFilter($policy->cooldown);
     }
 
-    private function applyBumps(string $composerFile, BumpPlan $plan): void
+    private function applyBumps(string $composerFile, FixPlan $plan): void
     {
         $manipulator = new JsonManipulator((string) file_get_contents($composerFile));
 
@@ -481,13 +481,13 @@ EOT
         file_put_contents($composerFile, $manipulator->getContents());
     }
 
-    private function restore(IOInterface $io, string $composerFile, ?string $jsonBackup, string $lockFile, ?string $lockBackup): void
+    private function restore(IOInterface $io, string $composerFile, ?string $composerBackup, string $lockFile, ?string $lockBackup): void
     {
-        if ($jsonBackup === null) {
+        if ($composerBackup === null) {
             return;
         }
 
-        file_put_contents($composerFile, $jsonBackup);
+        file_put_contents($composerFile, $composerBackup);
 
         if ($lockBackup !== null) {
             file_put_contents($lockFile, $lockBackup);
@@ -531,7 +531,7 @@ EOT
 
     private function reportVulnerabilities(IOInterface $io, ScanResult $scan): void
     {
-        $this->status($io, sprintf(
+        $this->write($io, sprintf(
             '<warning>[composer-fix] Found %d advisory(ies) affecting %d installed package(s):</warning>',
             $scan->advisoryCount(),
             count($scan->vulnerabilities),
@@ -540,7 +540,7 @@ EOT
         foreach ($scan->vulnerabilities as $vulnerability) {
             $severity = $vulnerability->highestSeverity();
 
-            $this->status($io, sprintf(
+            $this->write($io, sprintf(
                 '  <info>%s</info> (%s)%s',
                 $vulnerability->name(),
                 $vulnerability->prettyInstalledVersion(),
@@ -548,23 +548,23 @@ EOT
             ));
 
             foreach ($vulnerability->advisories as $advisory) {
-                $this->status($io, sprintf(
+                $this->write($io, sprintf(
                     '    %s%s',
                     $advisory->title,
                     $advisory->cve !== null && $advisory->cve !== '' ? ' ('.$advisory->cve.')' : '',
                 ));
 
                 if ($io->isVerbose() && $advisory->link !== null && $advisory->link !== '') {
-                    $this->status($io, '      '.$advisory->link);
+                    $this->write($io, '      '.$advisory->link);
                 }
             }
         }
     }
 
-    private function reportPlan(IOInterface $io, BumpPlan $plan, bool $dryRun): void
+    private function reportPlan(IOInterface $io, FixPlan $plan, bool $dryRun): void
     {
         foreach ($plan->bumps as $bump) {
-            $this->status($io, sprintf(
+            $this->write($io, sprintf(
                 '<info>[composer-fix] %s %s: %s -> %s (safe: %s)%s</info>',
                 $dryRun ? 'Would bump' : 'Bumping',
                 $bump->name,
@@ -620,13 +620,13 @@ EOT
         $updated = [];
 
         foreach ($scan->vulnerabilities as $vulnerability) {
-            $now = ($installedByName[$vulnerability->name()] ?? null)?->getPrettyVersion();
+            $newVersion = ($installedByName[$vulnerability->name()] ?? null)?->getPrettyVersion();
 
-            if ($now !== null && $now !== $vulnerability->prettyInstalledVersion()) {
+            if ($newVersion !== null && $newVersion !== $vulnerability->prettyInstalledVersion()) {
                 $updated[] = [
                     'package' => $vulnerability->name(),
                     'from' => $vulnerability->prettyInstalledVersion(),
-                    'to' => $now,
+                    'to' => $newVersion,
                 ];
             }
         }
@@ -638,14 +638,14 @@ EOT
      * @param  list<PackageInterface>  $installed
      * @return list<array{package: string, requiresPhp: string, platformPhp: string}>
      */
-    private function platformOvershoots(Composer $composer, array $installed): array
+    private function platformWarnings(Composer $composer, array $installed): array
     {
         $platform = $composer->getConfig()->get('platform');
         $configured = is_array($platform) ? ($platform['php'] ?? null) : null;
 
         if ($configured !== null) {
             $floor = (new VersionParser())->normalize((string) $configured);
-            $label = $configured.' (config.platform.php)';
+            $floorLabel = $configured.' (config.platform.php)';
         } else {
             $phpLink = $composer->getPackage()->getRequires()['php'] ?? null;
 
@@ -654,38 +654,38 @@ EOT
             }
 
             $floor = $phpLink->getConstraint()->getLowerBound()->getVersion();
-            $label = $phpLink->getPrettyConstraint().' (require.php)';
+            $floorLabel = $phpLink->getPrettyConstraint().' (require.php)';
         }
 
         $floorVersion = new Constraint('==', $floor);
-        $overshoots = [];
+        $platformWarnings = [];
 
         foreach ($this->packagesByName($installed) as $package) {
             $link = $package->getRequires()['php'] ?? null;
 
             if ($link !== null && ! $link->getConstraint()->matches($floorVersion)) {
-                $overshoots[] = [
+                $platformWarnings[] = [
                     'package' => $package->getName(),
                     'requiresPhp' => $link->getPrettyConstraint(),
-                    'platformPhp' => $label,
+                    'platformPhp' => $floorLabel,
                 ];
             }
         }
 
-        return $overshoots;
+        return $platformWarnings;
     }
 
     /**
-     * @param  list<array{package: string, requiresPhp: string, platformPhp: string}>  $overshoots
+     * @param  list<array{package: string, requiresPhp: string, platformPhp: string}>  $platformWarnings
      */
-    private function reportOvershoots(IOInterface $io, array $overshoots): void
+    private function reportPlatformWarnings(IOInterface $io, array $platformWarnings): void
     {
-        foreach ($overshoots as $overshoot) {
+        foreach ($platformWarnings as $warning) {
             $io->writeError(sprintf(
                 '<warning>[composer-fix] %s requires php %s, above the project floor of %s — the lock may not install on every php the project supports.</warning>',
-                $overshoot['package'],
-                $overshoot['requiresPhp'],
-                $overshoot['platformPhp'],
+                $warning['package'],
+                $warning['requiresPhp'],
+                $warning['platformPhp'],
             ));
         }
     }
@@ -693,7 +693,7 @@ EOT
     private function reportResidual(IOInterface $io, ScanResult $scan, bool $force, bool $noFail): int
     {
         if ($scan->isClean()) {
-            $this->status($io, '<info>[composer-fix] All advisories resolved.</info>');
+            $this->write($io, '<info>[composer-fix] All advisories resolved.</info>');
 
             return 0;
         }
@@ -717,16 +717,16 @@ EOT
 
     /**
      * @param  list<array{package: string, from: string, to: string}>  $updated
-     * @param  list<array{package: string, requiresPhp: string, platformPhp: string}>  $overshoots
+     * @param  list<array{package: string, requiresPhp: string, platformPhp: string}>  $platformWarnings
      */
     private function finish(
         OutputInterface $output,
         ScanResult $scan,
-        BumpPlan $plan,
+        FixPlan $plan,
         int $exitCode,
         array $updated = [],
         ?ScanResult $residual = null,
-        array $overshoots = [],
+        array $platformWarnings = [],
     ): int {
         if (! $this->json) {
             return $exitCode;
@@ -761,7 +761,7 @@ EOT
                 'package' => $vulnerability->name(),
                 'installed' => $vulnerability->prettyInstalledVersion(),
             ], $residual->vulnerabilities),
-            'platformWarnings' => $overshoots,
+            'platformWarnings' => $platformWarnings,
         ];
 
         $output->writeln(json_encode($result, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW);
@@ -769,7 +769,7 @@ EOT
         return $exitCode;
     }
 
-    private function status(IOInterface $io, string $message): void
+    private function write(IOInterface $io, string $message): void
     {
         $this->json ? $io->writeError($message) : $io->write($message);
     }
