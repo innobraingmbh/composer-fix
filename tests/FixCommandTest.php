@@ -25,7 +25,7 @@ use Composer\Semver\VersionParser;
 use DateTimeImmutable;
 use Innobrain\ComposerFix\ConstraintBump;
 use Innobrain\ComposerFix\FixCommand;
-use Innobrain\ComposerFix\BumpPlan;
+use Innobrain\ComposerFix\FixPlan;
 use Innobrain\ComposerFix\ScanResult;
 use Innobrain\ComposerFix\SkippedFix;
 use Innobrain\ComposerFix\Vulnerability;
@@ -253,7 +253,7 @@ final class FixCommandTest extends TestCase
         $this->assertSame('7.2.0', $skip->safeVersion);
     }
 
-    public function test_classify_skip_treats_a_dev_only_escape_as_not_fixable(): void
+    public function test_classify_skip_reports_dev_only_when_only_a_branch_head_escapes(): void
     {
         $skip = $this->classifySkip(
             $this->vulnerability('laravel/framework', '10.10.0', '<10.48.29'),
@@ -324,7 +324,7 @@ final class FixCommandTest extends TestCase
         $composerFile = (string) tempnam(sys_get_temp_dir(), 'composer-fix');
         file_put_contents($composerFile, json_encode(['require' => ['laravel/framework' => '^11.0', 'guzzlehttp/guzzle' => '^7.0']], JSON_PRETTY_PRINT));
 
-        $plan = new BumpPlan([new ConstraintBump('guzzlehttp/guzzle', 'require', '^7.0', '^7.9.2', '7.9.2')]);
+        $plan = new FixPlan([new ConstraintBump('guzzlehttp/guzzle', 'require', '^7.0', '^7.9.2', '7.9.2')]);
 
         (new ReflectionMethod(FixCommand::class, 'applyBumps'))->invoke(new FixCommand(), $composerFile, $plan);
 
@@ -353,7 +353,7 @@ final class FixCommandTest extends TestCase
         (new ReflectionProperty(FixCommand::class, 'json'))->setValue($command, true);
 
         $output = new BufferedOutput();
-        (new ReflectionMethod(FixCommand::class, 'finish'))->invoke($command, $output, $scan, new BumpPlan(), 0);
+        (new ReflectionMethod(FixCommand::class, 'finish'))->invoke($command, $output, $scan, new FixPlan(), 0);
 
         $result = json_decode($output->fetch(), true, flags: JSON_THROW_ON_ERROR);
 
@@ -361,7 +361,7 @@ final class FixCommandTest extends TestCase
         $this->assertSame('https://example.test/a\<b', $result['advisories'][0]['advisories'][0]['link']);
     }
 
-    public function test_platform_overshoots_flags_packages_above_the_configured_platform_php(): void
+    public function test_platform_warnings_flag_packages_above_the_configured_platform_php(): void
     {
         $composer = $this->composerWithPlatform(platformPhp: '8.1.0');
 
@@ -371,14 +371,14 @@ final class FixCommandTest extends TestCase
         $fine = $this->package('psr/log', '3.0.0');
         $fine->setRequires(['php' => $this->link('psr/log', 'php', '>=8.0')]);
 
-        $overshoots = $this->platformOvershoots($composer, [$tooNew, $fine]);
+        $platformWarnings = $this->platformWarnings($composer, [$tooNew, $fine]);
 
-        $this->assertCount(1, $overshoots);
-        $this->assertSame('symfony/console', $overshoots[0]['package']);
-        $this->assertSame('>=8.2', $overshoots[0]['requiresPhp']);
+        $this->assertCount(1, $platformWarnings);
+        $this->assertSame('symfony/console', $platformWarnings[0]['package']);
+        $this->assertSame('>=8.2', $platformWarnings[0]['requiresPhp']);
     }
 
-    public function test_platform_overshoots_falls_back_to_the_require_php_floor(): void
+    public function test_platform_warnings_fall_back_to_the_require_php_floor(): void
     {
         $composer = $this->composerWithPlatform(platformPhp: null, requirePhp: '^8.1');
 
@@ -388,32 +388,32 @@ final class FixCommandTest extends TestCase
         $fine = $this->package('psr/log', '3.0.0');
         $fine->setRequires(['php' => $this->link('psr/log', 'php', '^8.1')]);
 
-        $overshoots = $this->platformOvershoots($composer, [$tooNew, $fine]);
+        $platformWarnings = $this->platformWarnings($composer, [$tooNew, $fine]);
 
-        $this->assertCount(1, $overshoots);
-        $this->assertSame('symfony/console', $overshoots[0]['package']);
+        $this->assertCount(1, $platformWarnings);
+        $this->assertSame('symfony/console', $platformWarnings[0]['package']);
     }
 
-    public function test_platform_overshoots_is_silent_without_a_php_floor(): void
+    public function test_platform_warnings_are_silent_without_a_php_floor(): void
     {
         $composer = $this->composerWithPlatform(platformPhp: null);
 
         $package = $this->package('symfony/console', '8.0.0');
         $package->setRequires(['php' => $this->link('symfony/console', 'php', '>=8.2')]);
 
-        $this->assertSame([], $this->platformOvershoots($composer, [$package]));
+        $this->assertSame([], $this->platformWarnings($composer, [$package]));
     }
 
-    public function test_platform_overshoots_report_an_aliased_package_once(): void
+    public function test_platform_warnings_report_an_aliased_package_once(): void
     {
         $composer = $this->composerWithPlatform(platformPhp: '8.1.0');
 
         $package = $this->package('acme/lib', 'dev-main');
         $package->setRequires(['php' => $this->link('acme/lib', 'php', '>=8.2')]);
 
-        $overshoots = $this->platformOvershoots($composer, [new AliasPackage($package, '2.9999999.9999999.9999999-dev', '2.x-dev'), $package]);
+        $platformWarnings = $this->platformWarnings($composer, [new AliasPackage($package, '2.9999999.9999999.9999999-dev', '2.x-dev'), $package]);
 
-        $this->assertCount(1, $overshoots);
+        $this->assertCount(1, $platformWarnings);
     }
 
     public function test_updated_versions_diffs_the_scanned_packages_against_the_fresh_install(): void
@@ -434,7 +434,7 @@ final class FixCommandTest extends TestCase
         ], $updated);
     }
 
-    private function plan(RootPackage $root, array $published, array $installed, array $vulnerabilities, bool $force = false): BumpPlan
+    private function plan(RootPackage $root, array $published, array $installed, array $vulnerabilities, bool $force = false): FixPlan
     {
         $repositoryManager = $this->createMock(RepositoryManager::class);
         $repositoryManager->method('getRepositories')->willReturn([new ArrayRepository($published)]);
@@ -482,9 +482,9 @@ final class FixCommandTest extends TestCase
         return array_map(fn (PackageInterface $package) => $package->getPrettyVersion(), $installable['vendor/pkg']);
     }
 
-    private function platformOvershoots(Composer $composer, array $installed): array
+    private function platformWarnings(Composer $composer, array $installed): array
     {
-        $method = new ReflectionMethod(FixCommand::class, 'platformOvershoots');
+        $method = new ReflectionMethod(FixCommand::class, 'platformWarnings');
 
         return $method->invoke(new FixCommand(), $composer, $installed);
     }

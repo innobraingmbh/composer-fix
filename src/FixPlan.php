@@ -2,7 +2,7 @@
 
 namespace Innobrain\ComposerFix;
 
-final class BumpPlan
+final class FixPlan
 {
     /**
      * @param  list<ConstraintBump>  $bumps
