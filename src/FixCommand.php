@@ -9,6 +9,7 @@ use Composer\DependencyResolver\Request;
 use Composer\Factory;
 use Composer\Installer;
 use Composer\IO\IOInterface;
+use Composer\IO\NullIO;
 use Composer\Json\JsonManipulator;
 use Composer\Package\AliasPackage;
 use Composer\Package\PackageInterface;
@@ -58,6 +59,10 @@ By default it updates only within your existing composer.json constraints, like 
 normal <info>composer update</info>. Packages whose safe version is not reachable —
 out of range, blocked by dependents, held back by a cooldown, or unfixable —
 are skipped and reported, so the reachable fixes still land.
+
+When the affected packages cannot update on their own — a safe version needs a
+newer version of a locked dependency — their dependencies are updated too, like
+<info>--with-dependencies</info>.
 
 A branch head (dev version) is never treated as a fix: when only e.g. 10.x-dev
 escapes an advisory the package is reported as unfixable instead of updated to
@@ -148,7 +153,7 @@ EOT
             : '<info>[composer-fix] Updating affected packages...</info>');
 
         try {
-            $exitCode = $this->runUpdate($input, $io, $composer, $allowList, $dryRun);
+            $exitCode = $this->runUpdate($input, $output, $io, $composer, $allowList, $dryRun);
         } catch (Throwable $e) {
             $this->restore($io, $composerFile, $composerBackup, $lockFile, $lockBackup);
 
@@ -498,22 +503,51 @@ EOT
         $io->writeError('<error>[composer-fix] Update failed — restored composer.json'.($lockBackup !== null ? ' and composer.lock' : '').'.</error>');
     }
 
-    private function runUpdate(InputInterface $input, IOInterface $io, Composer $composer, array $allowList, bool $dryRun): int
+    private function runUpdate(InputInterface $input, OutputInterface $output, IOInterface $io, Composer $composer, array $allowList, bool $dryRun): int
     {
-        $install = Installer::create($io, $composer);
+        $transitiveFlag = $this->transitiveFlag($input);
 
+        if ($transitiveFlag === Request::UPDATE_ONLY_LISTED && $this->failsToResolveWithoutDependencies($input, $output, $io, $allowList)) {
+            $this->write($io, '<info>[composer-fix] The affected packages cannot update on their own — also updating their dependencies, like -w.</info>');
+
+            $transitiveFlag = Request::UPDATE_LISTED_WITH_TRANSITIVE_DEPS_NO_ROOT_REQUIRE;
+        }
+
+        return $this->installer($io, $composer, $allowList, $transitiveFlag)->setDryRun($dryRun)->run();
+    }
+
+    private function failsToResolveWithoutDependencies(InputInterface $input, OutputInterface $output, IOInterface $io, array $allowList): bool
+    {
+        $silentIo = new NullIO();
+
+        foreach ($io->getAuthentications() as $repositoryName => $authentication) {
+            $silentIo->setAuthentication($repositoryName, $authentication['username'], $authentication['password']);
+        }
+
+        $composer = $this->createComposerInstance($input, $silentIo);
+        $this->dispatchCommandEvent($composer, $input, $output);
+
+        $exitCode = $this->installer($silentIo, $composer, $allowList, Request::UPDATE_ONLY_LISTED)
+            ->setInstall(false)
+            ->setWriteLock(false)
+            ->setRunScripts(false)
+            ->setAudit(false)
+            ->run();
+
+        return $exitCode === Installer::ERROR_DEPENDENCY_RESOLUTION_FAILED;
+    }
+
+    private function installer(IOInterface $io, Composer $composer, array $allowList, int $transitiveFlag): Installer
+    {
         $devMode = $composer->getRepositoryManager()->getLocalRepository()->getDevMode() ?? true;
 
-        $install
-            ->setDryRun($dryRun)
+        return Installer::create($io, $composer)
             ->setUpdate(true)
             ->setUpdateAllowList($allowList)
-            ->setUpdateAllowTransitiveDependencies($this->transitiveFlag($input))
+            ->setUpdateAllowTransitiveDependencies($transitiveFlag)
             ->setDevMode($devMode)
             ->setOptimizeAutoloader((bool) $composer->getConfig()->get('optimize-autoloader'))
             ->setPreferStable($composer->getPackage()->getPreferStable());
-
-        return $install->run();
     }
 
     private function transitiveFlag(InputInterface $input): int

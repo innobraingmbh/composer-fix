@@ -45,6 +45,13 @@ the fixes that are reachable. Each skip is reported with its reason:
   would otherwise land on e.g. `10.x-dev`, which only hides the advisory.
 - `unfixable` — no published version escapes the advisory.
 
+When a safe version needs a newer version of a locked dependency (e.g.
+`guzzlehttp/psr7` 2.13 needs `psr/http-message` ^1.1 while 1.0 is locked), the
+affected packages cannot update on their own. `composer fix` checks for that
+before it updates and then updates their dependencies too, like `-w`. A
+dependency that is itself a root requirement still stays put; pass `-W` to let
+it move as well.
+
 After updating, any package whose `php` requirement exceeds the project's php
 floor (`config.platform.php`, or the lower bound of `require.php`) is reported
 as a warning — the lock may not install on the oldest php the project claims
@@ -114,7 +121,7 @@ failed update). The exit code keeps its usual meaning.
 | `--force` | Bump constraints when the safe version is out of range. |
 | `--dry-run` | Preview the plan without changing anything. |
 | `--no-dev` | Ignore `require-dev` packages in the audit. Never installs or removes dev packages either way — vendor keeps its current dev/no-dev state. |
-| `-w`, `--with-dependencies` | Also update dependencies of affected packages (except root requirements). |
+| `-w`, `--with-dependencies` | Also update dependencies of affected packages (except root requirements). Applied automatically when the affected packages cannot update without it. |
 | `-W`, `--with-all-dependencies` | Also update dependencies of affected packages, including root requirements. |
 | `--ignore-unreachable` | Ignore repositories that are unreachable or return a non-200. |
 | `--no-fail` | Exit `0` even when packages remain vulnerable after the update. |
@@ -144,7 +151,8 @@ exempt security fixes that are past its security window from the cooldown.
    during a targeted update).
 3. With `--force`, resolve the lowest safe version of each affected root
    requirement that its installed dependents allow, and rewrite its constraint.
-4. Run a targeted `composer update` on the fixable packages only.
+4. Run a targeted `composer update` on the fixable packages only — with their
+   dependencies, like `-w`, when a solve without them fails.
 5. Re-audit, warn about packages requiring php above the project floor, and
    report anything still vulnerable.
 
