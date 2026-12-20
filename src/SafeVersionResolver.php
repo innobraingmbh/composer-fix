@@ -12,17 +12,7 @@ use Composer\Semver\Constraint\ConstraintInterface;
 final class SafeVersionResolver
 {
     /**
-     * Lowest known version that escapes every advisory — lowest, not newest, so
-     * --force makes the smallest constraint bump that removes the vulnerability.
-     * A candidate qualifies when it meets the minimum stability, is outside the
-     * affected range, and is not a downgrade. Null when none exists.
-     *
-     * Branch heads (dev versions) are never fixes: on an EOL major the advisory
-     * prunes every tag and minimum-stability dev would let the solver land on
-     * e.g. 10.x-dev, which only hides the advisory. Pass $allowDev to detect
-     * that situation, not to fix with it.
-     *
-     * @param  iterable<PackageInterface>  $candidates  every known version of the package
+     * @param  iterable<PackageInterface>  $candidates
      */
     public function lowestSafeVersion(
         iterable $candidates,

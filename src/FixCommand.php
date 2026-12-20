@@ -183,8 +183,7 @@ EOT
     }
 
     /**
-     * Composer's own update commands dispatch this event too. soak-time relies on
-     * it to exempt security fixes from Composer's cooldown before anything resolves.
+     * Composer's own update commands dispatch this event too.
      */
     private function dispatchCommandEvent(Composer $composer, InputInterface $input, OutputInterface $output): void
     {
@@ -222,9 +221,6 @@ EOT
     }
 
     /**
-     * On a fresh clone vendor/composer/installed.json does not exist yet, so
-     * audit the lock file instead, like `composer audit --locked`.
-     *
      * @return list<PackageInterface>
      */
     private function lockedPackages(Composer $composer, bool $noDev): array
@@ -253,8 +249,7 @@ EOT
     }
 
     /**
-     * Splits the vulnerable packages into what can actually be fixed and what
-     * must be skipped. Skipped packages stay off the update allow list so one
+     * Skipped packages stay off the update allow list so one
      * unfixable package (EOL major, fix only in the next major) cannot trip
      * Composer's advisory policy and fail the whole solve.
      *
@@ -323,10 +318,6 @@ EOT
     }
 
     /**
-     * Everything that pins the package's version: the root constraint plus the
-     * constraints of installed dependents, which stay locked during a targeted
-     * update.
-     *
      * @param  list<PackageInterface>  $installed
      */
     private function constraintFor(RootPackageInterface $rootPackage, array $installed, string $name): ConstraintInterface
@@ -376,8 +367,6 @@ EOT
             );
         }
 
-        // No installable safe version. If one exists among all published versions,
-        // it was held back by Composer's cooldown or a pool filter such as soak-time.
         $published = $repoSet->findPackages($name);
         $publishedSafe = $resolver->lowestSafeVersion($published, $affected, $installedVersion, $minimumStability);
 
@@ -447,11 +436,6 @@ EOT
         return new CooldownPoolFilter($policy->cooldown);
     }
 
-    /**
-     * Patch-level caret (e.g. ^5.4.20) so the constraint excludes the vulnerable
-     * lower versions, not just the install. Falls back to Composer's own
-     * recommendation for branch/dev versions.
-     */
     private function recommendedConstraint(PackageInterface $safe, VersionSelector $versionSelector): string
     {
         $pretty = ltrim($safe->getPrettyVersion(), 'vV');
@@ -485,8 +469,6 @@ EOT
     {
         $install = Installer::create($io, $composer);
 
-        // --no-dev only filters the audit; keep vendor as it was installed so
-        // fixing vulnerabilities never installs or removes dev packages.
         $devMode = $composer->getRepositoryManager()->getLocalRepository()->getDevMode() ?? true;
 
         $install
@@ -625,10 +607,6 @@ EOT
     }
 
     /**
-     * Packages whose php requirement exceeds the project's php floor —
-     * config.platform.php, or the lower bound of require.php. Such a lock
-     * would not install on the oldest php the project claims to support.
-     *
      * @param  list<PackageInterface>  $installed
      * @return list<array{package: string, requiresPhp: string, platformPhp: string}>
      */
@@ -684,10 +662,6 @@ EOT
         }
     }
 
-    /**
-     * Reports what is still vulnerable after the run. Returns 1 so CI fails on
-     * packages that could not be fixed, unless --no-fail was passed.
-     */
     private function reportResidual(IOInterface $io, ScanResult $scan, bool $force, bool $noFail): int
     {
         if ($scan->isClean()) {
@@ -714,10 +688,6 @@ EOT
     }
 
     /**
-     * With --json, prints the machine-readable result as the last line of
-     * stdout. $residual is null when the post-update state is unknown
-     * (dry run or a failed update).
-     *
      * @param  list<array{package: string, from: string, to: string}>  $updated
      * @param  list<array{package: string, requiresPhp: string, platformPhp: string}>  $overshoots
      */
@@ -771,10 +741,6 @@ EOT
         return $exitCode;
     }
 
-    /**
-     * Status messages go to stdout normally, but to stderr in --json mode so
-     * stdout stays parseable.
-     */
     private function status(IOInterface $io, string $message): void
     {
         $this->json ? $io->writeError($message) : $io->write($message);

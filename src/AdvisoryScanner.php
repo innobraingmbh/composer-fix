@@ -8,10 +8,6 @@ use Composer\Repository\RepositorySet;
 final class AdvisoryScanner
 {
     /**
-     * Match installed packages against published advisories. Composer only
-     * returns advisories covering the installed version, so every result is
-     * actionable.
-     *
      * @param  list<PackageInterface>  $installed
      */
     public function scan(RepositorySet $repoSet, array $installed, bool $ignoreUnreachable = false): ScanResult
