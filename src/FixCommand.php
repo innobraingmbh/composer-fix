@@ -28,6 +28,7 @@ use Composer\Semver\VersionParser;
 use RuntimeException;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
+use Symfony\Component\Console\Output\NullOutput;
 use Symfony\Component\Console\Output\OutputInterface;
 use Throwable;
 
@@ -61,8 +62,8 @@ out of range, blocked by dependents, held back by a cooldown, or unfixable —
 are skipped and reported, so the reachable fixes still land.
 
 When the affected packages cannot update on their own — a safe version needs a
-newer version of a locked dependency — their dependencies are updated too, like
-<info>--with-dependencies</info>.
+newer version of a locked dependency — the dependencies that must move are
+updated too, like <info>--with-dependencies --minimal-changes</info>.
 
 A branch head (dev version) is never treated as a fix: when only e.g. 10.x-dev
 escapes an advisory the package is reported as unfixable instead of updated to
@@ -153,7 +154,7 @@ EOT
             : '<info>[composer-fix] Updating affected packages...</info>');
 
         try {
-            $exitCode = $this->runUpdate($input, $output, $io, $composer, $allowList, $dryRun);
+            $exitCode = $this->runUpdate($input, $io, $composer, $allowList, $dryRun);
         } catch (Throwable $e) {
             $this->restore($io, $composerFile, $composerBackup, $lockFile, $lockBackup);
 
@@ -503,20 +504,23 @@ EOT
         $io->writeError('<error>[composer-fix] Update failed — restored composer.json'.($lockBackup !== null ? ' and composer.lock' : '').'.</error>');
     }
 
-    private function runUpdate(InputInterface $input, OutputInterface $output, IOInterface $io, Composer $composer, array $allowList, bool $dryRun): int
+    private function runUpdate(InputInterface $input, IOInterface $io, Composer $composer, array $allowList, bool $dryRun): int
     {
         $transitiveFlag = $this->transitiveFlag($input);
 
-        if ($transitiveFlag === Request::UPDATE_ONLY_LISTED && $this->failsToResolveWithoutDependencies($input, $output, $io, $allowList)) {
-            $this->write($io, '<info>[composer-fix] The affected packages cannot update on their own — also updating their dependencies, like -w.</info>');
+        if ($transitiveFlag === Request::UPDATE_ONLY_LISTED && $this->failsToResolveWithoutDependencies($input, $io, $allowList)) {
+            $this->write($io, '<info>[composer-fix] The affected packages cannot update on their own — also updating the dependencies they need, like -w --minimal-changes.</info>');
 
-            $transitiveFlag = Request::UPDATE_LISTED_WITH_TRANSITIVE_DEPS_NO_ROOT_REQUIRE;
+            return $this->installer($io, $composer, $allowList, Request::UPDATE_LISTED_WITH_TRANSITIVE_DEPS_NO_ROOT_REQUIRE)
+                ->setMinimalUpdate()
+                ->setDryRun($dryRun)
+                ->run();
         }
 
         return $this->installer($io, $composer, $allowList, $transitiveFlag)->setDryRun($dryRun)->run();
     }
 
-    private function failsToResolveWithoutDependencies(InputInterface $input, OutputInterface $output, IOInterface $io, array $allowList): bool
+    private function failsToResolveWithoutDependencies(InputInterface $input, IOInterface $io, array $allowList): bool
     {
         $silentIo = new NullIO();
 
@@ -525,7 +529,7 @@ EOT
         }
 
         $composer = $this->createComposerInstance($input, $silentIo);
-        $this->dispatchCommandEvent($composer, $input, $output);
+        $this->dispatchCommandEvent($composer, $input, new NullOutput());
 
         $exitCode = $this->installer($silentIo, $composer, $allowList, Request::UPDATE_ONLY_LISTED)
             ->setInstall(false)
