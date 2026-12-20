@@ -143,7 +143,7 @@ exempt security fixes that are past its security window from the cooldown.
    constraint plus the constraints of installed dependents (which stay locked
    during a targeted update).
 3. With `--force`, resolve the lowest safe version of each affected root
-   requirement and rewrite its constraint.
+   requirement that its installed dependents allow, and rewrite its constraint.
 4. Run a targeted `composer update` on the fixable packages only.
 5. Re-audit, warn about packages requiring php above the project floor, and
    report anything still vulnerable.

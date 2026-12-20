@@ -10,9 +10,9 @@ final class BumpPlan
      * @param  list<SkippedFix>  $skipped
      */
     public function __construct(
-        public readonly array $bumps,
-        public readonly array $updatable,
-        public readonly array $skipped,
+        public readonly array $bumps = [],
+        public readonly array $updatable = [],
+        public readonly array $skipped = [],
     ) {}
 
     public function hasBumps(): bool
