@@ -13,7 +13,6 @@ use PHPUnit\Framework\Attributes\WithoutErrorHandler;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use Symfony\Component\Console\Input\ArrayInput;
-use Symfony\Component\Console\Output\NullOutput;
 
 final class UpdateWithDependenciesTest extends TestCase
 {
@@ -53,29 +52,30 @@ final class UpdateWithDependenciesTest extends TestCase
 
     // Composer silences its own file warnings through error_reporting, which PHPUnit's handler reports anyway.
     #[WithoutErrorHandler]
-    public function test_run_update_also_updates_dependencies_when_the_safe_version_needs_a_newer_one(): void
+    public function test_run_update_also_updates_only_the_dependencies_the_safe_version_needs(): void
     {
-        $this->lock(['vendor/pkg' => '1.0.0', 'vendor/dep' => '1.0.0']);
+        $this->lock(['vendor/pkg' => '1.0.0', 'vendor/dep' => '1.0.0', 'vendor/other' => '1.0.0']);
         $this->writeComposerJson(['vendor/pkg' => '^1.1']);
 
         [$exitCode, $output] = $this->dryRunUpdate(['vendor/pkg']);
 
         $this->assertSame(0, $exitCode);
-        $this->assertStringContainsString('also updating their dependencies', $output);
+        $this->assertStringContainsString('also updating the dependencies they need', $output);
         $this->assertStringContainsString('vendor/dep (1.0.0 => 1.1.0)', $output);
         $this->assertStringContainsString('vendor/pkg (1.0.0 => 1.1.0)', $output);
+        $this->assertStringNotContainsString('vendor/other (1.0.0 => 1.1.0)', $output);
     }
 
     #[WithoutErrorHandler]
     public function test_run_update_leaves_dependencies_alone_when_the_locked_ones_fit(): void
     {
-        $this->lock(['vendor/pkg' => '1.0.0', 'vendor/dep' => '1.1.0']);
+        $this->lock(['vendor/pkg' => '1.0.0', 'vendor/dep' => '1.1.0', 'vendor/other' => '1.0.0']);
         $this->writeComposerJson(['vendor/pkg' => '^1.1']);
 
         [$exitCode, $output] = $this->dryRunUpdate(['vendor/pkg']);
 
         $this->assertSame(0, $exitCode);
-        $this->assertStringNotContainsString('also updating their dependencies', $output);
+        $this->assertStringNotContainsString('also updating', $output);
         $this->assertStringContainsString('vendor/pkg (1.0.0 => 1.1.0)', $output);
     }
 
@@ -91,7 +91,6 @@ final class UpdateWithDependenciesTest extends TestCase
         $exitCode = (new ReflectionMethod(FixCommand::class, 'runUpdate'))->invoke(
             $command,
             new ArrayInput([], $command->getDefinition()),
-            new NullOutput(),
             $io,
             Factory::create(new NullIO(), null, true),
             $allowList,
@@ -111,7 +110,6 @@ final class UpdateWithDependenciesTest extends TestCase
         Installer::create(new NullIO(), Factory::create(new NullIO(), null, true))
             ->setUpdate(true)
             ->setInstall(false)
-            ->setDumpAutoloader(false)
             ->setAudit(false)
             ->run();
     }
@@ -126,10 +124,12 @@ final class UpdateWithDependenciesTest extends TestCase
             'repositories' => [
                 ['packagist.org' => false],
                 ['type' => 'package', 'package' => [
-                    ['name' => 'vendor/pkg', 'version' => '1.0.0', 'type' => 'metapackage', 'require' => ['vendor/dep' => '^1.0']],
-                    ['name' => 'vendor/pkg', 'version' => '1.1.0', 'type' => 'metapackage', 'require' => ['vendor/dep' => '^1.1']],
+                    ['name' => 'vendor/pkg', 'version' => '1.0.0', 'type' => 'metapackage', 'require' => ['vendor/dep' => '^1.0', 'vendor/other' => '^1.0']],
+                    ['name' => 'vendor/pkg', 'version' => '1.1.0', 'type' => 'metapackage', 'require' => ['vendor/dep' => '^1.1', 'vendor/other' => '^1.0']],
                     ['name' => 'vendor/dep', 'version' => '1.0.0', 'type' => 'metapackage'],
                     ['name' => 'vendor/dep', 'version' => '1.1.0', 'type' => 'metapackage'],
+                    ['name' => 'vendor/other', 'version' => '1.0.0', 'type' => 'metapackage'],
+                    ['name' => 'vendor/other', 'version' => '1.1.0', 'type' => 'metapackage'],
                 ]],
             ],
         ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
